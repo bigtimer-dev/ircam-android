@@ -53,20 +53,25 @@ class UsbPool2Source(
     override fun open() {
         val c = manager.openDevice(device) ?: throw IOException("Could not open the USB camera (permission denied?)")
         conn = c
-        for (i in 0 until device.interfaceCount) {
-            val itf = device.getInterface(i)
-            if (itf.interfaceClass == 0x0E) c.claimInterface(itf, true) // detach uvcvideo if bound
-        }
-        val err = arrayOfNulls<String>(1)
-        handle = NativeUvc.nativeOpen(c.fileDescriptor, Pools.POOL2_W, Pools.POOL2_H, err)
-        if (handle == 0L) throw IOException(err[0] ?: "Could not open the UVC stream")
-        NativeUvc.nativeStart(handle)?.let { throw IOException(it) }
-        cam.setGeometry(Pools.POOL2_W, Pools.POOL2_H, Pools.POOL_2)
-        defaultConfig()
-        Thermal.generateLut(cam)
-        if (device.vendorId == P2ProControl.VID && device.productId == P2ProControl.PID) {
-            p2 = P2ProControl(c)
-            canSwitchRange = true
+        try {
+            for (i in 0 until device.interfaceCount) {
+                val itf = device.getInterface(i)
+                if (itf.interfaceClass == 0x0E) c.claimInterface(itf, true) // detach uvcvideo if bound
+            }
+            val err = arrayOfNulls<String>(1)
+            handle = NativeUvc.nativeOpen(c.fileDescriptor, Pools.POOL2_W, Pools.POOL2_H, err)
+            if (handle == 0L) throw IOException(err[0] ?: "Could not open the UVC stream")
+            NativeUvc.nativeStart(handle)?.let { throw IOException(it) }
+            cam.setGeometry(Pools.POOL2_W, Pools.POOL2_H, Pools.POOL_2)
+            defaultConfig()
+            Thermal.generateLut(cam)
+            if (device.vendorId == P2ProControl.VID && device.productId == P2ProControl.PID) {
+                p2 = P2ProControl(c)
+                canSwitchRange = true
+            }
+        } catch (e: Exception) {
+            close()
+            throw if (e is IOException) e else IOException(e.message ?: e.toString())
         }
     }
 

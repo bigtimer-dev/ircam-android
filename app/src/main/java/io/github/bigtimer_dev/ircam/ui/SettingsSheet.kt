@@ -61,6 +61,7 @@ fun SettingsSheet(vm: CameraViewModel, onDismiss: () -> Unit) {
     val p by vm.params.collectAsState()
     val state by vm.state.collectAsState()
     val high by vm.highRange.collectAsState()
+    val rangeBusy by vm.rangeBusy.collectAsState()
     var materialDialog by remember { mutableStateOf(false) }
     val analysis = state is CamState.Analysis
     val live = state as? CamState.Live
@@ -115,7 +116,9 @@ fun SettingsSheet(vm: CameraViewModel, onDismiss: () -> Unit) {
                 SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
                     listOf("Low range" to false, "High range" to true).forEachIndexed { i, (label, h) ->
                         SegmentedButton(
-                            selected = high == h, onClick = { vm.setHighRange(h) },
+                            selected = high == h,
+                            enabled = !rangeBusy && high != h,
+                            onClick = { vm.setHighRange(h) },
                             shape = SegmentedButtonDefaults.itemShape(i, 2),
                         ) { Text(label) }
                     }

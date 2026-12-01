@@ -316,16 +316,16 @@ static void check_lag(uvc_cam *c, struct libusb_transfer *t, int np) {
         if (end == (int) own) own_v++;
         else if (end == (int) prev) prev_v++;
     }
-    if (!own_v && !prev_v) return;
     if (c->lag_mode < 0) {
         c->votes_own += own_v; c->votes_prev += prev_v;
-        if (c->votes_own + c->votes_prev < 32) return;
+        if (c->votes_own + c->votes_prev < 32 && ++c->calib_xfers < 64) return;
         c->lag_mode = c->votes_prev > c->votes_own ? 1 : 0;
         c->calib_xfers = 0;
         LOGI("packet lengths: %s (votes own %d, previous %d)",
              c->lag_mode ? "lagging one transfer" : "normal", c->votes_own, c->votes_prev);
         return;
     }
+    if (!own_v && !prev_v) return;
     int against = c->lag_mode ? own_v > prev_v : prev_v > own_v;
     c->calib_xfers = against ? c->calib_xfers + 1 : 0; /* consecutive transfers contradicting the mode */
     if (c->calib_xfers >= 2) {
@@ -366,7 +366,12 @@ static void LIBUSB_CALL on_transfer(struct libusb_transfer *t) {
         memset(t->buffer, 0xEE, t->length);
         if (libusb_submit_transfer(t) == 0) return;
     }
-    if (t->status == LIBUSB_TRANSFER_NO_DEVICE) c->running = 0;
+    if (t->status == LIBUSB_TRANSFER_NO_DEVICE) {
+        pthread_mutex_lock(&c->lock);
+        c->running = 0;
+        pthread_cond_broadcast(&c->cond);
+        pthread_mutex_unlock(&c->lock);
+    }
     c->active--;
 }
 
@@ -399,7 +404,11 @@ uvc_cam *uvc_open(int fd, int width, int height, char *err, size_t errlen) {
     uvc_cam *c = calloc(1, sizeof *c);
     if (!c) return NULL;
     pthread_mutex_init(&c->lock, NULL);
-    pthread_cond_init(&c->cond, NULL);
+    pthread_condattr_t attr;
+    pthread_condattr_init(&attr);
+    pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+    pthread_cond_init(&c->cond, &attr);
+    pthread_condattr_destroy(&attr);
     c->fid = -1;
     c->width = width;
     c->height = height;
@@ -440,16 +449,27 @@ int uvc_start(uvc_cam *c) {
     c->have_prev = c->votes_own = c->votes_prev = c->calib_xfers = c->st_lag_switch = 0;
     for (int i = 0; i < NUM_TRANSFERS; i++) {
         struct libusb_transfer *t;
+        uint8_t *buf;
         if (c->iso) {
             int len = c->pkt_size * ISO_PACKETS;
             t = libusb_alloc_transfer(ISO_PACKETS);
-            uint8_t *buf = malloc(len);
+            buf = t ? malloc(len) : NULL;
+            if (!t || !buf) {
+                if (t) libusb_free_transfer(t);
+                set_err(c, "alloc iso transfer", 0);
+                break;
+            }
             libusb_fill_iso_transfer(t, c->h, c->ep, buf, len, ISO_PACKETS, on_transfer, c, 1000);
             libusb_set_iso_packet_lengths(t, c->pkt_size);
         } else {
             int len = (int) c->payload_size;
             t = libusb_alloc_transfer(0);
-            uint8_t *buf = malloc(len);
+            buf = t ? malloc(len) : NULL;
+            if (!t || !buf) {
+                if (t) libusb_free_transfer(t);
+                set_err(c, "alloc bulk transfer", 0);
+                break;
+            }
             libusb_fill_bulk_transfer(t, c->h, c->ep, buf, len, on_transfer, c, 1000);
         }
         t->flags = LIBUSB_TRANSFER_FREE_BUFFER;
@@ -457,15 +477,28 @@ int uvc_start(uvc_cam *c) {
         if ((r = libusb_submit_transfer(t)) == 0) c->active++;
         else set_err(c, "submit transfer", r);
     }
-    if (!c->active) { c->running = 0; return -1; }
-    if (pthread_create(&c->thread, NULL, event_thread, c) == 0) c->thread_started = 1;
+    if (!c->active) {
+        c->running = 0;
+        for (int i = 0; i < NUM_TRANSFERS; i++) {
+            if (c->xfers[i]) { libusb_free_transfer(c->xfers[i]); c->xfers[i] = NULL; }
+        }
+        return -1;
+    }
+    if (pthread_create(&c->thread, NULL, event_thread, c) == 0) {
+        c->thread_started = 1;
+    } else {
+        set_err(c, "start event thread", 0);
+        uvc_stop(c);
+        return -1;
+    }
     LOGI("streaming %dx%d via %s endpoint 0x%02x", c->width, c->height, c->iso ? "iso" : "bulk", c->ep);
     return 0;
 }
 
 int uvc_read(uvc_cam *c, uint8_t *out, size_t len, int timeout_ms) {
+    if (!c) return -1;
     struct timespec ts;
-    clock_gettime(CLOCK_REALTIME, &ts);
+    clock_gettime(CLOCK_MONOTONIC, &ts);
     ts.tv_sec += timeout_ms / 1000;
     ts.tv_nsec += (long) (timeout_ms % 1000) * 1000000L;
     if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
@@ -487,8 +520,11 @@ int uvc_read(uvc_cam *c, uint8_t *out, size_t len, int timeout_ms) {
 }
 
 void uvc_stop(uvc_cam *c) {
-    if (!c || !c->running && !c->thread_started) return;
+    if (!c || (!c->running && !c->thread_started)) return;
+    pthread_mutex_lock(&c->lock);
     c->running = 0;
+    pthread_cond_broadcast(&c->cond);
+    pthread_mutex_unlock(&c->lock);
     for (int i = 0; i < NUM_TRANSFERS; i++)
         if (c->xfers[i]) libusb_cancel_transfer(c->xfers[i]);
     if (c->thread_started) {

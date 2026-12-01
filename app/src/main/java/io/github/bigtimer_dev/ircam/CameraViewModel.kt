@@ -40,6 +40,7 @@ import io.github.bigtimer_dev.ircam.thermal.UsbPool2Source
 import io.github.bigtimer_dev.ircam.ui.Renderer
 import io.github.bigtimer_dev.ircam.ui.Selection
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -71,9 +72,10 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     val palettes = Palettes(app)
     val media = Media(app)
     val renderer = Renderer()
+    private val exportRenderer = Renderer()
     private val processor = Processor(palettes)
     val emissivityTable: List<Pair<String, Double>> = runCatching {
-        val a = JSONArray(app.assets.open("emissivity.json").bufferedReader().readText())
+        val a = JSONArray(app.assets.open("emissivity.json").bufferedReader().use { it.readText() })
         List(a.length()) { a.getJSONArray(it).let { e -> e.getString(0) to e.getDouble(1) } }
     }.getOrDefault(emptyList())
 
@@ -119,14 +121,18 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     val lastThumb = _lastThumb.asStateFlow()
     private val _messages = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val messages = _messages.asSharedFlow()
+    fun notify(msg: String) { _messages.tryEmit(msg) }
 
     private var source: FrameSource? = null
     private var worker: Thread? = null
+    private var connectJob: Job? = null
+    private var sessionId = 0L
     @Volatile private var running = false
     @Volatile private var paramsDirty = true
     private val lock = Any()
+    private val recordLock = Any()
     private var lastRaw: ByteArray? = null
-    private var recorder: VideoRecorder? = null
+    @Volatile private var recorder: VideoRecorder? = null
     private val control = Executors.newSingleThreadExecutor()
     private var liveDevice: UsbDevice? = null
     private var paused = false
@@ -273,14 +279,19 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun start(src: FrameSource) {
         stopSource()
+        val sid = ++sessionId
         val live = src.live
         _state.value = if (src is SnapshotSource) _state.value else CamState.Connecting(src.name)
-        viewModelScope.launch {
+        connectJob = viewModelScope.launch {
             val err = withContext(Dispatchers.IO) {
                 try { src.open(); null } catch (e: Exception) { e.message ?: e.toString() }
             }
+            if (sid != sessionId) {
+                withContext(Dispatchers.IO) { runCatching { src.close() } }
+                return@launch
+            }
             if (err != null) {
-                src.close()
+                withContext(Dispatchers.IO) { runCatching { src.close() } }
                 _state.value = CamState.Idle(findCamera() != null, err)
                 return@launch
             }
@@ -327,17 +338,28 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
                     if (src is NetworkSource && frames % 12 == 0L) _link.value = src.linkStats()
                     val s = effective(_settings.value)
                     val res = synchronized(lock) {
-                        lastRaw = if (src.live) raw.copyOf() else raw
+                        if (src.live) {
+                            val buf = lastRaw?.takeIf { it.size == raw.size } ?: ByteArray(raw.size).also { lastRaw = it }
+                            System.arraycopy(raw, 0, buf, 0, raw.size)
+                        } else {
+                            lastRaw = raw
+                        }
                         processor.process(src.cam, raw, s, _spots.value, _boxes.value, frames, if (src.live) fps else 0.0)
                     }
                     _frame.value = res
-                    recorder?.let { r ->
-                        try {
-                            r.frame { c -> renderer.drawExport(c, res, s, _params.value.emissivity) }
-                        } catch (e: Exception) {
-                            _messages.tryEmit("Recording failed: ${e.message}")
-                            stopRecording()
+                    var recFailed: String? = null
+                    synchronized(recordLock) {
+                        recorder?.let { r ->
+                            try {
+                                r.frame { c -> exportRenderer.drawExport(c, res, s, _params.value.emissivity) }
+                            } catch (e: Exception) {
+                                recFailed = e.message
+                            }
                         }
+                    }
+                    if (recFailed != null) {
+                        _messages.tryEmit("Recording failed: $recFailed")
+                        stopRecording()
                     }
                 } catch (e: IOException) {
                     if (running && src.live) {
@@ -357,9 +379,15 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun stopSource() {
+        sessionId++
+        connectJob?.cancel()
+        connectJob = null
         stopRecording()
         running = false
-        worker?.let { it.join(2000) }
+        worker?.let {
+            it.interrupt()
+            it.join(2000)
+        }
         worker = null
         source?.let { s -> control.execute { s.close() } }
         source = null
@@ -367,11 +395,17 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
 
     fun onBackground() {
         if (_recording.value != null) return
-        val s = _state.value
-        if (s is CamState.Live) {
-            paused = true
-            stopSource()
-            _state.value = CamState.Connecting(s.name)
+        when (val s = _state.value) {
+            is CamState.Live -> {
+                paused = true
+                stopSource()
+                _state.value = CamState.Connecting(s.name)
+            }
+            is CamState.Connecting -> {
+                paused = true
+                stopSource()
+            }
+            else -> {}
         }
     }
 
@@ -532,16 +566,19 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     fun snapshot() {
         val f = _frame.value ?: return
         val src = source ?: return
-        val raw = synchronized(lock) { lastRaw?.copyOf() } ?: return
+        val snap = synchronized(lock) {
+            val raw = lastRaw?.copyOf() ?: return
+            val cam = src.cam
+            Triple(raw, RawMeta.of(cam), cam.width to cam.height)
+        }
+        val (raw, meta, dims) = snap
         val s = effective(_settings.value)
         val emi = _params.value.emissivity
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val cam = src.cam
-                val meta = RawMeta.of(cam)
-                val rgb = RawFiles.buildRawFrame(raw, cam.width, cam.height, meta)
-                val img = renderer.renderExport(f, s, emi)
-                val item = media.saveSnapshot(img, rgb, cam.width, cam.height)
+                val rgb = RawFiles.buildRawFrame(raw, dims.first, dims.second, meta)
+                val img = Renderer().renderExport(f, s, emi)
+                val item = media.saveSnapshot(img, rgb, dims.first, dims.second)
                 img.recycle()
                 _lastThumb.value = item.imageUri
                 _messages.tryEmit("Snapshot saved to Pictures/IRCAM")
@@ -558,7 +595,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         val emi = _params.value.emissivity
         viewModelScope.launch(Dispatchers.IO) {
             try {
-                val img = renderer.renderExport(f, s, emi)
+                val img = Renderer().renderExport(f, s, emi)
                 val uri = media.saveEditedImage(img)
                 img.recycle()
                 _lastThumb.value = uri
@@ -575,11 +612,12 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
         try {
             val (w, h) = renderer.exportSize(f)
             val uri = media.newVideo()
-            try {
-                recorder = VideoRecorder(ctx, uri, w, h)
+            val rec = try {
+                VideoRecorder(ctx, uri, w, h)
             } catch (e: Exception) {
                 media.discard(uri); throw e
             }
+            synchronized(recordLock) { recorder = rec }
             frozenDisplayRot = displayRot
             _recording.value = RecState(System.currentTimeMillis())
         } catch (e: Exception) {
@@ -588,8 +626,11 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun stopRecording() {
-        val r = recorder ?: return
-        recorder = null
+        val r = synchronized(recordLock) {
+            val cur = recorder ?: return
+            recorder = null
+            cur
+        }
         _recording.value = null
         if (frozenDisplayRot != null) {
             val old = effective(_settings.value)
@@ -598,7 +639,7 @@ class CameraViewModel(app: Application) : AndroidViewModel(app) {
             if (new.rotation != old.rotation) transformObjects(old, new)
         }
         control.execute {
-            val ok = r.stop()
+            val ok = synchronized(recordLock) { r.stop() }
             if (ok) { media.finishVideo(r.uri); _messages.tryEmit("Video saved to Movies/IRCAM") }
             else { media.discard(r.uri); _messages.tryEmit("Recording was empty and has been discarded") }
         }

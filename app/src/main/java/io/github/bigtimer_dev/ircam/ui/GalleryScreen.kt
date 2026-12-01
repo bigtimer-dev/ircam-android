@@ -4,11 +4,14 @@ package io.github.bigtimer_dev.ircam.ui
 
 import android.Manifest
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.os.Build
 import android.provider.MediaStore
 import android.util.Size
+import androidx.core.content.ContextCompat
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
@@ -59,7 +62,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -92,19 +94,35 @@ fun GalleryScreen(vm: CameraViewModel, onBack: () -> Unit, onOpen: (SnapshotItem
 
     val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { reload++ }
     LaunchedEffect(Unit) {
-        val perms = if (Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
-        else arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
-        permLauncher.launch(perms)
+        val perms = when {
+            Build.VERSION.SDK_INT >= 34 -> arrayOf(
+                Manifest.permission.READ_MEDIA_IMAGES,
+                Manifest.permission.READ_MEDIA_VIDEO,
+                Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
+            )
+            Build.VERSION.SDK_INT >= 33 -> arrayOf(Manifest.permission.READ_MEDIA_IMAGES, Manifest.permission.READ_MEDIA_VIDEO)
+            else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
+        }
+        val granted = if (Build.VERSION.SDK_INT >= 34 &&
+            ContextCompat.checkSelfPermission(ctx, Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) == PackageManager.PERMISSION_GRANTED
+        ) {
+            true
+        } else {
+            perms.all { ContextCompat.checkSelfPermission(ctx, it) == PackageManager.PERMISSION_GRANTED }
+        }
+        if (!granted) permLauncher.launch(perms)
     }
     val deleteLauncher = rememberLauncherForActivityResult(ActivityResultContracts.StartIntentSenderForResult()) {
         if (it.resultCode == Activity.RESULT_OK) { selected = emptySet(); reload++; vm.refreshLastThumb() }
     }
 
-    val snapshots by produceState(emptyList<SnapshotItem>(), reload) {
-        value = withContext(Dispatchers.IO) { runCatching { vm.media.listSnapshots() }.getOrDefault(emptyList()) }
+    var snapshots by remember { mutableStateOf(emptyList<SnapshotItem>()) }
+    LaunchedEffect(reload) {
+        snapshots = withContext(Dispatchers.IO) { runCatching { vm.media.listSnapshots() }.getOrDefault(emptyList()) }
     }
-    val videos by produceState(emptyList<VideoItem>(), reload) {
-        value = withContext(Dispatchers.IO) { runCatching { vm.media.listVideos() }.getOrDefault(emptyList()) }
+    var videos by remember { mutableStateOf(emptyList<VideoItem>()) }
+    LaunchedEffect(reload) {
+        videos = withContext(Dispatchers.IO) { runCatching { vm.media.listVideos() }.getOrDefault(emptyList()) }
     }
 
     fun selectedUris(): List<android.net.Uri> =
@@ -121,11 +139,13 @@ fun GalleryScreen(vm: CameraViewModel, onBack: () -> Unit, onOpen: (SnapshotItem
             actions = {
                 if (selected.isNotEmpty()) {
                     IconButton(onClick = {
-                        val uris = if (tab == 0) snapshots.filter { it.rawUri in selected }.mapNotNull { it.imageUri } else selected.toList()
-                        val i = Intent(Intent.ACTION_SEND_MULTIPLE).setType(if (tab == 0) "image/png" else "video/mp4")
-                            .putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
-                            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        ctx.startActivity(Intent.createChooser(i, "Share"))
+                        val uris = if (tab == 0) snapshots.filter { it.rawUri in selected }.map { it.imageUri ?: it.rawUri } else selected.toList()
+                        if (uris.isNotEmpty()) {
+                            val i = Intent(Intent.ACTION_SEND_MULTIPLE).setType(if (tab == 0) "image/png" else "video/mp4")
+                                .putParcelableArrayListExtra(Intent.EXTRA_STREAM, ArrayList(uris))
+                                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            runCatching { ctx.startActivity(Intent.createChooser(i, "Share")) }
+                        }
                     }) { Icon(Icons.Rounded.Share, "Share") }
                     IconButton(onClick = { confirmDelete = true }) { Icon(Icons.Rounded.DeleteOutline, "Delete") }
                 }
@@ -168,7 +188,11 @@ fun GalleryScreen(vm: CameraViewModel, onBack: () -> Unit, onOpen: (SnapshotItem
                         uri = v.uri, date = v.dateMillis, selected = isSel, video = true,
                         onClick = {
                             if (selected.isNotEmpty()) selected = if (isSel) selected - v.uri else selected + v.uri
-                            else ctx.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(v.uri, "video/mp4").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                            else try {
+                                ctx.startActivity(Intent(Intent.ACTION_VIEW).setDataAndType(v.uri, "video/mp4").addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION))
+                            } catch (_: ActivityNotFoundException) {
+                                vm.notify("No video player app found on this device.")
+                            }
                         },
                         onLongClick = { selected = selected + v.uri },
                     )
@@ -206,8 +230,9 @@ fun GalleryScreen(vm: CameraViewModel, onBack: () -> Unit, onOpen: (SnapshotItem
 @Composable
 private fun Tile(uri: android.net.Uri, date: Long, selected: Boolean, video: Boolean, onClick: () -> Unit, onLongClick: () -> Unit) {
     val ctx = LocalContext.current
-    val bmp by produceState<Bitmap?>(null, uri) {
-        value = withContext(Dispatchers.IO) { runCatching { ctx.contentResolver.loadThumbnail(uri, Size(400, 300), null) }.getOrNull() }
+    var bmp by remember(uri) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(uri) {
+        bmp = withContext(Dispatchers.IO) { runCatching { ctx.contentResolver.loadThumbnail(uri, Size(400, 300), null) }.getOrNull() }
     }
     Column(
         Modifier.clip(RoundedCornerShape(14.dp)).background(Ui.Panel)

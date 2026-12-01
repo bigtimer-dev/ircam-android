@@ -10,7 +10,7 @@ class Palettes(context: Context) {
 
     init {
         val am = context.assets
-        names = am.open("palette_names.txt").bufferedReader().readLines().filter { it.isNotBlank() }
+        names = am.open("palette_names.txt").bufferedReader().use { it.readLines() }.filter { it.isNotBlank() }
         data = am.open("palettes.bin").use { it.readBytes() }
     }
 

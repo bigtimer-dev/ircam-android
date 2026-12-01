@@ -88,7 +88,10 @@ object Irw1 {
         }
     }
 
-    fun subscribePacket(token: String): ByteArray = SUB_MAGIC + token.toByteArray().copyOf(minOf(16, token.length))
+    fun subscribePacket(token: String): ByteArray {
+        val tb = token.toByteArray(Charsets.UTF_8)
+        return SUB_MAGIC + tb.copyOf(minOf(16, tb.size))
+    }
 
     /** True when frame id [a] comes after [b] (32-bit wrap-around). */
     fun newer(a: Long, b: Long): Boolean {
@@ -119,12 +122,12 @@ class Irw1Assembler(val rows: Int) {
     var lostRows = 0L; private set
     var bad = 0L; private set
 
-    private fun publish(): Frame {
+    private fun publish(copy: Boolean = false): Frame {
         val missing = rows - haveCount
         frames++
         if (missing > 0) { partial++; lostRows += missing }
         done = true
-        return Frame(buf, fid, ts, flags)
+        return Frame(if (copy) buf.copyOf() else buf, fid, ts, flags)
     }
 
     /** Feeds one datagram; returns 0, 1 or 2 finished frames. */
@@ -136,7 +139,8 @@ class Irw1Assembler(val rows: Int) {
         } catch (e: Irw1.ProtocolException) { bad++; return emptyList() }
         val out = ArrayList<Frame>(2)
         if (fid < 0 || Irw1.newer(band.frameId, fid)) {
-            if (fid >= 0 && !done) out.add(publish())
+            // Snapshot buf before the new frame's band overwrites it below.
+            if (fid >= 0 && !done) out.add(publish(copy = true))
             fid = band.frameId; ts = band.tsUs; flags = band.flags; done = false
             have.fill(false); haveCount = 0
         } else if (band.frameId != fid || done) {
@@ -150,6 +154,8 @@ class Irw1Assembler(val rows: Int) {
         if (haveCount == rows) out.add(publish())
         return out
     }
+
+    fun close() { inflater.end() }
 
     fun loss(): Double = if (frames > 0) lostRows.toDouble() / (frames * rows) else 0.0
 }
