@@ -48,6 +48,31 @@ class Irw1Test {
         assertEquals(9L, out[0].frameId)
         assertArrayEquals(expected(16), out[0].values)          // second band kept from frame 7
         assertTrue(a.loss() > 0)
+        a.close()
+    }
+
+    @Test fun partialFrameIsNotOverwrittenByTriggeringBand() {
+        val a = Irw1Assembler(2)
+        // Build a 1-row band for frame 1 (all 100s) and a 1-row band for frame 2 (all 200s)
+        fun band(fid: Int, row0: Int, value: Int): ByteArray {
+            val pkt = ByteArray(Irw1.HEADER_SIZE + 256 * 2)
+            pkt[0] = 'I'.code.toByte(); pkt[1] = 'R'.code.toByte(); pkt[2] = 'W'.code.toByte(); pkt[3] = '1'.code.toByte()
+            pkt[4] = 1; pkt[5] = 0 // version 1, codec raw
+            pkt[8] = fid.toByte()
+            pkt[20] = row0.toByte()
+            pkt[22] = 1
+            for (x in 0 until 256) {
+                pkt[Irw1.HEADER_SIZE + 2 * x] = (value and 0xFF).toByte()
+                pkt[Irw1.HEADER_SIZE + 2 * x + 1] = ((value shr 8) and 0xFF).toByte()
+            }
+            return pkt
+        }
+        assertEquals(0, a.feed(band(1, 0, 100), Irw1.HEADER_SIZE + 512).size)
+        val out = a.feed(band(2, 0, 200), Irw1.HEADER_SIZE + 512)
+        assertEquals(1, out.size)
+        assertEquals(1L, out[0].frameId)
+        assertEquals(100, out[0].values[0])                     // must NOT be overwritten by frame 2's 200
+        a.close()
     }
 
     @Test fun staleDuplicateAndJunkDatagramsAreIgnored() {

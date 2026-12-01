@@ -282,6 +282,7 @@ class NetworkSource(hostSpec: String, private val network: Network?) : FrameSour
         try { ctrl?.close() } catch (e: IOException) { }
         udp?.close()
         ctrl = null; udp = null
+        asm.close()
     }
 }
 

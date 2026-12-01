@@ -35,6 +35,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -118,6 +119,10 @@ private fun ImageArea(vm: CameraViewModel, state: CamState) {
                         if (state is CamState.Connecting) "Starting ${state.name}…" else "Waiting for frames…",
                         color = Ui.TextDim,
                     )
+                    if (state is CamState.Connecting) {
+                        Spacer(Modifier.height(8.dp))
+                        TextButton(onClick = vm::disconnect) { Text("Cancel") }
+                    }
                 }
             } else {
                 ThermalView(vm, f, settings, tool, selection, Modifier.fillMaxSize())
@@ -142,11 +147,10 @@ private fun TopBar(vm: CameraViewModel, state: CamState, onSettings: () -> Unit)
                 Text(java.text.DateFormat.getDateTimeInstance(java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT).format(java.util.Date(state.item.dateMillis)), style = MaterialTheme.typography.bodySmall, color = Ui.TextDim)
             }
             ShareButton {
-                state.item.imageUri?.let { uri ->
-                    val i = Intent(Intent.ACTION_SEND).setType("image/png").putExtra(Intent.EXTRA_STREAM, uri)
-                        .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    ctx.startActivity(Intent.createChooser(i, "Share snapshot"))
-                }
+                val uri = state.item.imageUri ?: state.item.rawUri
+                val i = Intent(Intent.ACTION_SEND).setType("image/png").putExtra(Intent.EXTRA_STREAM, uri)
+                    .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                runCatching { ctx.startActivity(Intent.createChooser(i, "Share snapshot")) }
             }
         } else {
             val live = state as? CamState.Live

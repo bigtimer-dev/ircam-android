@@ -173,8 +173,8 @@ fun ThermalView(
                                 is Drag.MoveBox -> {
                                     val f = cur.value
                                     val bw = d.start.x1 - d.start.x0; val bh = d.start.y1 - d.start.y0
-                                    val nx = (d.start.x0 + q.x - d.origin.x).coerceIn(0f, f.width - bw)
-                                    val ny = (d.start.y0 + q.y - d.origin.y).coerceIn(0f, f.height - bh)
+                                    val nx = (d.start.x0 + q.x - d.origin.x).coerceIn(0f, (f.width - bw).coerceAtLeast(0f))
+                                    val ny = (d.start.y0 + q.y - d.origin.y).coerceIn(0f, (f.height - bh).coerceAtLeast(0f))
                                     vm.setBox(d.i, Box(nx, ny, nx + bw, ny + bh))
                                 }
                                 is Drag.ResizeBox -> vm.setBox(

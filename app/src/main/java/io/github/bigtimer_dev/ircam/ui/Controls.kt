@@ -60,7 +60,6 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -152,12 +151,10 @@ private fun LockButton(vm: CameraViewModel) {
 
 @Composable
 fun ColorRangeDialog(vm: CameraViewModel, onDismiss: () -> Unit) {
-    val s = vm.settings.value
-    val f = vm.frame.value
-    val lo0 = if (s.rangeLocked) s.lockLo else f?.barLo ?: 20.0
-    val hi0 = if (s.rangeLocked) s.lockHi else f?.barHi ?: 40.0
-    var lo by remember { mutableStateOf(s.unit.format(lo0)) }
-    var hi by remember { mutableStateOf(s.unit.format(hi0)) }
+    val s by vm.settings.collectAsState()
+    val f by vm.frame.collectAsState()
+    var lo by remember { mutableStateOf(s.unit.format(if (s.rangeLocked) s.lockLo else f?.barLo ?: 20.0)) }
+    var hi by remember { mutableStateOf(s.unit.format(if (s.rangeLocked) s.lockHi else f?.barHi ?: 40.0)) }
     val loV = lo.replace(',', '.').toDoubleOrNull()
     val hiV = hi.replace(',', '.').toDoubleOrNull()
     val valid = loV != null && hiV != null && hiV > loV
@@ -357,8 +354,9 @@ fun BottomControls(vm: CameraViewModel, state: CamState, onGallery: () -> Unit, 
 @Composable
 private fun GalleryThumb(uri: Uri?, onClick: () -> Unit) {
     val ctx = LocalContext.current
-    val bmp by produceState<Bitmap?>(null, uri) {
-        value = if (uri == null) null else withContext(Dispatchers.IO) {
+    var bmp by remember(uri) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(uri) {
+        bmp = if (uri == null) null else withContext(Dispatchers.IO) {
             runCatching { ctx.contentResolver.loadThumbnail(uri, Size(160, 160), null) }.getOrNull()
         }
     }

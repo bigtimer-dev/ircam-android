@@ -53,6 +53,10 @@ class FrameResult(
  */
 class Processor(private val palettes: Palettes) {
     private var td = IntArray(0)
+    private var rawImg = IntArray(0)
+    private var grey = IntArray(0)
+    private var px = IntArray(0)
+    private var sharpenSrc = IntArray(0)
     private val bitmaps = ArrayDeque<Bitmap>()
     private var kernel: DoubleArray? = null
 
@@ -86,7 +90,8 @@ class Processor(private val palettes: Palettes) {
         val h = if (rot % 2 == 0) sh else sw
         val n = w * h
         val temps = FloatArray(n)
-        val rawImg = IntArray(n)
+        if (rawImg.size != n) rawImg = IntArray(n)
+        val rawImg = this.rawImg
         val linear = cam.pool != Pools.POOL_1 && cam.pool != Pools.POOL_3
         var imax = 0
         var imin = 0
@@ -113,7 +118,8 @@ class Processor(private val palettes: Palettes) {
         if (hi <= lo) hi = lo + 0.1
 
         // automatic / manual gain control -> 14-bit grey (16383 = hottest)
-        val grey = IntArray(n)
+        if (grey.size != n) grey = IntArray(n)
+        val grey = this.grey
         val res = Pools.RES14.toDouble()
         if (!s.rangeLocked && linear && cam.tmaxRaw != cam.tminRaw) {
             val mx = cam.tmaxRaw.toDouble(); val mn = cam.tminRaw.toDouble()
@@ -126,7 +132,8 @@ class Processor(private val palettes: Palettes) {
         if (s.sharpen) sharpen(grey, w, h, 1.5)
 
         val pal = palettes.argb(s.palette, s.invertPalette)
-        val px = IntArray(n)
+        if (px.size != n) px = IntArray(n)
+        val px = this.px
         for (i in 0 until n) px[i] = pal[grey[i].coerceIn(0, Pools.RES14)]
         val bmp = nextBitmap(w, h)
         bmp.setPixels(px, 0, w, 0, 0, w, h)
@@ -171,7 +178,9 @@ class Processor(private val palettes: Palettes) {
             DoubleArray(9) { g[it] / m }.also { kernel = it }
         }
         val ksum = k.sum()
-        val src = img.copyOf()
+        if (sharpenSrc.size != img.size) sharpenSrc = IntArray(img.size)
+        System.arraycopy(img, 0, sharpenSrc, 0, img.size)
+        val src = sharpenSrc
         for (y in 0 until h) for (x in 0 until w) {
             var b = 0.0
             for (dy in -1..1) for (dx in -1..1) {

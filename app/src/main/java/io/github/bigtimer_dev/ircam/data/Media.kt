@@ -57,19 +57,37 @@ class Media(private val context: Context) {
     fun saveSnapshot(image: Bitmap, rawRgb: ByteArray, w: Int, h: Int): SnapshotItem {
         val stamp = timestamp()
         val imgUri = insert(images, "Snapshot_$stamp.png", "image/png", PICTURES_DIR)
-        resolver.openOutputStream(imgUri)!!.use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
-        publish(imgUri)
+        try {
+            val os = resolver.openOutputStream(imgUri) ?: throw IOException("Could not open $imgUri")
+            os.use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            publish(imgUri)
+        } catch (e: Exception) {
+            discard(imgUri)
+            throw e
+        }
         val rawUri = insert(images, "SnapShotRAW_$stamp.png", "image/png", PICTURES_DIR)
-        resolver.openOutputStream(rawUri)!!.use { RawFiles.writeRgbPng(it, rawRgb, w, h) }
-        publish(rawUri)
+        try {
+            val os = resolver.openOutputStream(rawUri) ?: throw IOException("Could not open $rawUri")
+            os.use { RawFiles.writeRgbPng(it, rawRgb, w, h) }
+            publish(rawUri)
+        } catch (e: Exception) {
+            discard(rawUri)
+            throw e
+        }
         return SnapshotItem(stamp, rawUri, imgUri, System.currentTimeMillis())
     }
 
     /** Overwrite the processed image of an existing snapshot (after editing it in analysis). */
     fun saveEditedImage(image: Bitmap): Uri {
         val uri = insert(images, "Snapshot_${timestamp()}.png", "image/png", PICTURES_DIR)
-        resolver.openOutputStream(uri)!!.use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
-        publish(uri)
+        try {
+            val os = resolver.openOutputStream(uri) ?: throw IOException("Could not open $uri")
+            os.use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
+            publish(uri)
+        } catch (e: Exception) {
+            discard(uri)
+            throw e
+        }
         return uri
     }
 
